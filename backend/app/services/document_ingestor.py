@@ -22,24 +22,181 @@ class DocumentIngestor:
         self.loaded_docs: Dict[str, DocumentRecord] = {}
         self._ocr_cache: Dict[str, Dict[str, Any]] = {}
         self._scan_and_index_starter_datasets()
-        self._warm_up_key_pages()
 
-    def _warm_up_key_pages(self):
-        """Pre-renders previews and pre-caches OCR blocks for high-traffic starter pages."""
-        warm_targets = [
-            ("02-delhivery-annual-report-fy24-excerpt.pdf", [6, 22, 36, 86]),
-            ("03-delhivery-q4-fy24-earnings-presentation.pdf", [1, 6, 14, 15]),
-            ("01-india-economic-survey-2024-25-excerpt.pdf", [28, 46, 76]),
-            ("02-rbi-annual-report-2024-25-excerpt.pdf", [35, 40, 42]),
-            ("03-imf-india-2025-article-iv-excerpt.pdf", [5, 14, 17])
-        ]
-        for doc_id, pages in warm_targets:
-            for p in pages:
-                try:
-                    self.render_page_preview(doc_id, p)
-                    self.get_page_ocr_blocks(doc_id, p)
-                except Exception:
-                    pass
+    def register_client_extracted_document(
+        self,
+        doc_id: str,
+        filename: str,
+        title: str,
+        sha256_hash: str,
+        total_pages: int,
+        file_size_bytes: int,
+        pages: List[Dict[str, Any]],
+        dataset_group: str = "custom",
+    ) -> Dict[str, Any]:
+        """
+        Registers a document whose PDF parsing, rasterization, and optional ONNX OCR
+        already ran client-side in browser Web Workers. Indexes all supplied pages,
+        populates the page OCR cache, extracts canonical facts, and links them into
+        the Knowledge Graph without blocking the server on PDF rendering.
+        """
+        from backend.app.services.fact_extractor import fact_extractor
+        from backend.app.services.graph_service import graph_service
+        from backend.app.services.grounded_qa_service import grounded_qa_service
+        from backend.app.services.multi_parser import multi_parser_engine
+        from backend.app.models.evidence import ParserDisagreement, DisagreementType
+
+        clean_title = title or filename.replace(".pdf", "").replace("-", " ").replace("_", " ").title()
+        doc_record = DocumentRecord(
+            document_id=doc_id,
+            filename=filename,
+            title=clean_title,
+            dataset_group=dataset_group,
+            sha256_hash=sha256_hash,
+            total_pages=total_pages,
+            file_size_bytes=file_size_bytes,
+            is_system_protected=False,
+            ingestion_status="COMPLETED",
+        )
+        self.loaded_docs[doc_id] = doc_record
+        mongo_service.save_document_meta(doc_record.model_dump())
+
+        all_facts = []
+        qa_pages = []
+        ocr_pages_count = 0
+        vector_pages_count = 0
+
+        for page_payload in pages:
+            page_num = int(page_payload.get("page_number", 1))
+            pw = float(page_payload.get("page_width", 612.0))
+            ph = float(page_payload.get("page_height", 792.0))
+            page_text = str(page_payload.get("text", "") or "")
+            source_engine = str(page_payload.get("extraction_source", "pdfjs_vector"))
+            raw_blocks = page_payload.get("blocks", []) or []
+            raw_tables = page_payload.get("tables", []) or []
+            vector_text_len = int(page_payload.get("vector_char_count", len(page_text)))
+            ocr_text = str(page_payload.get("ocr_text", "") or "")
+
+            if "ocr" in source_engine.lower():
+                ocr_pages_count += 1
+            else:
+                vector_pages_count += 1
+
+            cache_key = f"{doc_id}_p{page_num}"
+            normalized_blocks = []
+            for idx, b in enumerate(raw_blocks):
+                txt = " ".join(str(b.get("text", "")).split())
+                if not txt:
+                    continue
+                is_num = any(ch.isdigit() for ch in txt)
+                normalized_blocks.append({
+                    "x1": round(float(b.get("x1", 0.0)), 2),
+                    "y1": round(float(b.get("y1", 0.0)), 2),
+                    "x2": round(float(b.get("x2", 0.0)), 2),
+                    "y2": round(float(b.get("y2", 0.0)), 2),
+                    "text": txt,
+                    "block_id": int(b.get("block_id", idx)),
+                    "is_numeric": is_num,
+                    "source": b.get("source", source_engine),
+                    "confidence": float(b.get("confidence", 0.98)),
+                    "type": b.get("type") or ("metric_cell" if is_num and len(txt) < 32 else "text_block"),
+                })
+
+            self._ocr_cache[cache_key] = {
+                "page_number": page_num,
+                "page_width": round(pw, 2),
+                "page_height": round(ph, 2),
+                "extraction_source": source_engine,
+                "total_blocks": len(normalized_blocks),
+                "tables": raw_tables,
+                "blocks": normalized_blocks,
+            }
+
+            combined_text = page_text.strip()
+            if ocr_text and ocr_text.strip() and ocr_text.strip() not in combined_text:
+                combined_text = f"{combined_text}\n{ocr_text.strip()}".strip()
+
+            if len(combined_text) > 20:
+                qa_pages.append({
+                    "doc_id": doc_id,
+                    "doc_title": clean_title,
+                    "dataset_group": dataset_group,
+                    "page_number": page_num,
+                    "text": combined_text,
+                    "char_count": len(combined_text),
+                    "embedding": page_payload.get("embedding"),
+                })
+
+                page_facts = fact_extractor.extract_facts_from_page(
+                    doc_id=doc_id,
+                    doc_title=clean_title,
+                    doc_hash=sha256_hash,
+                    page_num=page_num,
+                    page_text=combined_text,
+                    fitz_page=None,
+                    entity_name_hint=clean_title.split()[0] if clean_title else None,
+                )
+                # Match fact value coordinates cleanly against client-extracted bounding blocks
+                for f in page_facts:
+                    val_tok = str(f.value.raw_text).replace("₹", "").replace("$", "").strip().split()[0]
+                    matched_block = next(
+                        (
+                            blk for blk in normalized_blocks
+                            if val_tok and val_tok in blk["text"]
+                        ),
+                        None,
+                    )
+                    if matched_block:
+                        f.provenance.bounding_box = [
+                            matched_block["x1"],
+                            matched_block["y1"],
+                            matched_block["x2"],
+                            matched_block["y2"],
+                        ]
+                    f.provenance.parser_engine = source_engine
+                    graph_service.add_canonical_fact(f)
+                all_facts.extend(page_facts)
+
+            # Live dual-engine check when client OCR supplemented scarce vector text
+            if ocr_text.strip() and vector_text_len < 60:
+                conflict_id = f"disagree_ocr_{Path(doc_id).stem}_p{page_num}"
+                disagreement = ParserDisagreement(
+                    conflict_id=conflict_id,
+                    document_id=doc_id,
+                    page_number=page_num,
+                    cell_or_region=f"Page {page_num} Scanned / Embedded Image Layer",
+                    parser_a_name="Browser ONNX OCR Worker",
+                    parser_a_value=ocr_text.strip()[:90],
+                    parser_a_bbox=normalized_blocks[0] and [
+                        normalized_blocks[0]["x1"],
+                        normalized_blocks[0]["y1"],
+                        normalized_blocks[0]["x2"],
+                        normalized_blocks[0]["y2"],
+                    ],
+                    parser_b_name="PDF.js Vector Text Stream",
+                    parser_b_value=f"(Only {vector_text_len} vector chars detected)",
+                    parser_b_bbox=None,
+                    disagreement_type=DisagreementType.CELL_BOUNDARY,
+                    adjudicated_value=ocr_text.strip()[:90],
+                    adjudicated_by="Client-Offloaded WebGPU/WASM OCR",
+                    adjudication_confidence=0.94,
+                    adjudication_explanation=(
+                        f"Native PDF vector layer yielded {vector_text_len} characters on Page {page_num}; "
+                        "client Web Worker offloaded image rasterization to local ONNX OCR to recover visual text."
+                    ),
+                )
+                multi_parser_engine.recorded_disagreements[conflict_id] = disagreement
+
+        grounded_qa_service.upsert_document_pages(doc_id, qa_pages)
+        new_edges = graph_service.link_candidate_facts(all_facts)
+        doc_record.extracted_facts_count = len(all_facts)
+        return {
+            "document": doc_record.model_dump(),
+            "facts_extracted": len(all_facts),
+            "new_graph_links": new_edges,
+            "vector_pages": vector_pages_count,
+            "ocr_pages": ocr_pages_count,
+        }
 
     def _scan_and_index_starter_datasets(self):
         """Scans and indexes the unpacked starter datasets."""

@@ -1,6 +1,7 @@
 from fastapi import APIRouter, HTTPException, Query, UploadFile, File
+from fastapi.responses import FileResponse
 from typing import Dict, Any, List, Optional
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from backend.app.services.graph_service import graph_service
 from backend.app.services.document_ingestor import document_ingestor
@@ -116,6 +117,64 @@ async def upload_document(file: UploadFile = File(...)):
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to ingest PDF: {str(e)}")
 
+class ClientExtractedBlock(BaseModel):
+    x1: float = 0.0
+    y1: float = 0.0
+    x2: float = 0.0
+    y2: float = 0.0
+    text: str
+    block_id: int = 0
+    source: str = "pdfjs_vector"
+    confidence: float = 0.98
+    type: Optional[str] = None
+
+class ClientExtractedPage(BaseModel):
+    page_number: int
+    page_width: float = 612.0
+    page_height: float = 792.0
+    extraction_source: str = "pdfjs_vector"
+    text: str = ""
+    ocr_text: str = ""
+    vector_char_count: int = 0
+    blocks: List[ClientExtractedBlock] = Field(default_factory=list)
+    tables: List[Dict[str, Any]] = Field(default_factory=list)
+    embedding: Optional[List[float]] = None
+
+class ClientExtractedIngestRequest(BaseModel):
+    document_id: str
+    filename: str
+    title: Optional[str] = None
+    sha256_hash: str
+    total_pages: int
+    file_size_bytes: int
+    dataset_group: str = "custom"
+    pages: List[ClientExtractedPage]
+
+@api_router.post("/documents/ingest-extracted")
+async def ingest_client_extracted_document(req: ClientExtractedIngestRequest):
+    """Receives compact browser-extracted vector + WebGPU/WASM ONNX OCR payloads."""
+    try:
+        return document_ingestor.register_client_extracted_document(
+            doc_id=req.document_id,
+            filename=req.filename,
+            title=req.title or req.filename,
+            sha256_hash=req.sha256_hash,
+            total_pages=req.total_pages,
+            file_size_bytes=req.file_size_bytes,
+            pages=[p.model_dump() for p in req.pages],
+            dataset_group=req.dataset_group,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Client ingestion failed: {str(e)}")
+
+@api_router.get("/documents/{doc_id}/pdf")
+async def stream_document_pdf(doc_id: str):
+    """Streams raw PDF bytes so pdfjs-dist renders starter/server PDFs directly on client."""
+    pdf_path = document_ingestor.get_pdf_path(doc_id)
+    if not pdf_path or not pdf_path.exists():
+        raise HTTPException(status_code=404, detail=f"PDF '{doc_id}' is not stored server-side.")
+    return FileResponse(path=str(pdf_path), media_type="application/pdf", filename=doc_id)
+
 @api_router.delete("/documents/{doc_id}")
 async def delete_document(doc_id: str):
     if doc_id not in document_ingestor.loaded_docs:
@@ -150,10 +209,13 @@ async def get_page_ocr_blocks(doc_id: str, page_num: int):
 
 class PageAskRequest(BaseModel):
     question: str
+    api_keys: Optional[Dict[str, str]] = None
 
 @api_router.post("/documents/{doc_id}/page/{page_num}/ask")
 async def ask_page_question(doc_id: str, page_num: int, req: PageAskRequest):
-    return await grounded_qa_service.answer_page_query(doc_id, page_num, req.question)
+    return await grounded_qa_service.answer_page_query(
+        doc_id, page_num, req.question, per_request_keys=req.api_keys
+    )
 
 # --- 6. ML Evaluation & Benchmarking ---
 @api_router.get("/ml/eval")
@@ -192,12 +254,74 @@ async def set_privacy_mode(req: PrivacyRequest):
     model_gateway.set_privacy_mode(req.enabled)
     return {"privacy_mode": model_gateway.privacy_mode}
 
+@api_router.post("/health/reload-env")
+async def reload_env_keys():
+    counts = model_gateway.reload_env_keys()
+    return {"reloaded_counts": counts, "status": model_gateway.get_health_status()}
+
+class RuntimeKeysRequest(BaseModel):
+    cerebras: Optional[str] = None
+    groq: Optional[str] = None
+    gemini: Optional[str] = None
+    clear: bool = False
+
+@api_router.post("/health/runtime-keys")
+async def set_runtime_keys(req: RuntimeKeysRequest):
+    model_gateway.set_runtime_keys(
+        cerebras=req.cerebras,
+        groq=req.groq,
+        gemini=req.gemini,
+        clear=req.clear,
+    )
+    return model_gateway.get_health_status()
+
+
+class LocalModelConfigRequest(BaseModel):
+    endpoint: Optional[str] = None
+    model: Optional[str] = None
+    api_key: Optional[str] = None
+    reset: bool = False
+
+
+@api_router.post("/health/local-model")
+async def set_local_model_config(req: LocalModelConfigRequest):
+    cfg = model_gateway.set_local_config(
+        endpoint=req.endpoint,
+        model=req.model,
+        api_key=req.api_key,
+        reset=req.reset,
+    )
+    return {"local_config": cfg, "status": model_gateway.get_health_status()}
+
+
+@api_router.post("/health/local-model/test")
+async def test_local_model_connection(req: LocalModelConfigRequest):
+    probe = await model_gateway.probe_local_models(
+        endpoint=req.endpoint,
+        api_key=req.api_key,
+    )
+    return {"probe": probe, "status": model_gateway.get_health_status()}
+
 from backend.app.services.grounded_qa_service import grounded_qa_service
 
 # --- 9. Grounded Query & Hallucination Firewall ---
 class QueryRequest(BaseModel):
     query: str
+    query_embedding: Optional[List[float]] = None
+    doc_ids: Optional[List[str]] = None
+    conversation_history: Optional[List[Dict[str, str]]] = None
+    api_keys: Optional[Dict[str, str]] = None
+    analysis_mode: Optional[str] = None
+    include_visuals: Optional[bool] = None
 
 @api_router.post("/query/grounded")
 async def execute_grounded_query(req: QueryRequest):
-    return await grounded_qa_service.answer_query(req.query)
+    return await grounded_qa_service.answer_query(
+        req.query,
+        query_embedding=req.query_embedding,
+        doc_ids=req.doc_ids,
+        conversation_history=req.conversation_history,
+        per_request_keys=req.api_keys,
+        analysis_mode=req.analysis_mode,
+        include_visuals=req.include_visuals,
+    )

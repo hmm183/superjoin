@@ -61,47 +61,8 @@ class GraphService:
                 self.add_canonical_fact(f)
                 all_extracted.append(f)
 
-        # Dynamically infer relationship edges across extracted facts using the trained classifier
-        try:
-            classifier = FactRelationshipClassifier()
-            for i in range(len(all_extracted)):
-                for j in range(i + 1, min(i + 10, len(all_extracted))):
-                    f_a = all_extracted[i]
-                    f_b = all_extracted[j]
-                    if f_a.fact_id == f_b.fact_id:
-                        continue
-                    try:
-                        feats = FeatureExtractor.extract_features(f_a, f_b)
-                        pred_class, conf, prob_dict, uncert, _ = classifier.predict(feats)
-                        if conf < 0.65:
-                            continue
-
-                        if pred_class == ContradictionClass.CORROBORATES:
-                            self.add_pairwise_edge(
-                                f_a.fact_id, f_b.fact_id,
-                                LinkType.CORROBORATES,
-                                weight=float(conf),
-                                delta=f"Corroboration ({f_a.value.raw_text} matches {f_b.value.raw_text})"
-                            )
-                        elif pred_class in [ContradictionClass.GENUINE_CONTRADICTION, ContradictionClass.NUMERICAL_DISCREPANCY]:
-                            self.add_pairwise_edge(
-                                f_a.fact_id, f_b.fact_id,
-                                LinkType.CONTRADICTS,
-                                weight=float(conf),
-                                is_tension_laser=True,
-                                delta=f"Divergence ({f_a.value.raw_text} vs {f_b.value.raw_text})"
-                            )
-                        elif pred_class == ContradictionClass.DEFINITION_MISMATCH:
-                            self.add_pairwise_edge(
-                                f_a.fact_id, f_b.fact_id,
-                                LinkType.CONTEXTUAL_DIFF,
-                                weight=float(conf),
-                                delta=f"Definition shift ({f_a.predicate.name} vs {f_b.predicate.name})"
-                            )
-                    except Exception:
-                        pass
-        except Exception as e:
-            print(f"[GraphService] Edge inference notice: {e}")
+        # Dynamically infer cross-document relationship edges using bucketed blocking
+        self.link_candidate_facts(all_extracted)
 
         # Link document citation
         doc_imf = "doc_03-imf-india-2025-article-iv-excerpt.pdf"
@@ -114,6 +75,130 @@ class GraphService:
                 weight=0.5,
                 delta="Official Source Citation"
             )
+
+    def link_candidate_facts(self, candidate_facts: List[CanonicalFact], max_pairs: int = 320) -> int:
+        """
+        Pairs candidate facts against graph facts sharing domain metric tokens or
+        compatible entities/units so cross-document matches work across all documents.
+        Returns count of newly added pairwise edges.
+        """
+        from backend.app.ml.classifier import FactRelationshipClassifier
+        from backend.app.ml.feature_extractor import FeatureExtractor
+        from backend.app.models.graph_nodes import NodeType
+
+        if not candidate_facts:
+            return 0
+
+        stopwords = {
+            "with", "from", "that", "this", "into", "percent", "cent", "india",
+            "crore", "million", "lakh", "year", "fiscal", "fy23", "fy24", "fy25",
+            "rate", "total", "quarter", "annual", "report",
+        }
+
+        def _metric_tokens(fact: CanonicalFact) -> List[str]:
+            raw = f"{fact.predicate.name} {fact.subject.canonical_name}".lower()
+            cleaned = "".join(ch if ch.isalnum() else " " for ch in raw)
+            return [t for t in cleaned.split() if len(t) >= 3 and t not in stopwords]
+
+        existing_facts: List[CanonicalFact] = []
+        for _, attrs in self.nx_graph.nodes(data=True):
+            if attrs.get("node_type") == NodeType.FACT and "metadata" in attrs:
+                try:
+                    existing_facts.append(CanonicalFact.model_validate(attrs["metadata"]))
+                except Exception:
+                    pass
+
+        buckets: Dict[str, List[CanonicalFact]] = {}
+        for ef in existing_facts:
+            unit_key = ef.value.unit.value if hasattr(ef.value.unit, "value") else str(ef.value.unit)
+            buckets.setdefault(f"u:{unit_key}", []).append(ef)
+            for tok in set(_metric_tokens(ef)):
+                buckets.setdefault(f"t:{tok}", []).append(ef)
+
+        added = 0
+        evaluated = 0
+        seen_pairs = set()
+
+        tension_classes = {
+            ContradictionClass.GENUINE_CONTRADICTION,
+            ContradictionClass.LIKELY_CONTRADICTION,
+            ContradictionClass.PARTIAL_CONTRADICTION,
+            ContradictionClass.UNIT_MISMATCH,
+        }
+        contextual_classes = {
+            ContradictionClass.CONTEXTUAL_DIFFERENCE,
+            ContradictionClass.SCOPE_MISMATCH,
+            ContradictionClass.TIME_MISMATCH,
+            ContradictionClass.DEFINITION_MISMATCH,
+            ContradictionClass.FORECAST_ACTUAL_MISMATCH,
+            ContradictionClass.REVISION,
+        }
+
+        try:
+            classifier = FactRelationshipClassifier()
+            for f_a in candidate_facts:
+                if evaluated >= max_pairs:
+                    break
+                unit_key = f_a.value.unit.value if hasattr(f_a.value.unit, "value") else str(f_a.value.unit)
+                a_tokens = set(_metric_tokens(f_a))
+                peers: List[CanonicalFact] = []
+                for tok in a_tokens:
+                    peers.extend(buckets.get(f"t:{tok}", []))
+                if not peers:
+                    peers.extend(buckets.get(f"u:{unit_key}", [])[:6])
+
+                per_fact_checks = 0
+                for f_b in peers:
+                    if evaluated >= max_pairs or per_fact_checks >= 8:
+                        break
+                    if f_a.fact_id == f_b.fact_id:
+                        continue
+                    if f_a.provenance.document_id == f_b.provenance.document_id:
+                        continue
+                    pair_key = tuple(sorted((f_a.fact_id, f_b.fact_id)))
+                    if pair_key in seen_pairs or self.nx_graph.has_edge(f_a.fact_id, f_b.fact_id) or self.nx_graph.has_edge(f_b.fact_id, f_a.fact_id):
+                        continue
+                    seen_pairs.add(pair_key)
+                    evaluated += 1
+                    per_fact_checks += 1
+
+                    feats = FeatureExtractor.extract_features(f_a, f_b)
+                    pred_class, conf, _, _, _ = classifier.predict(feats)
+                    if conf < 0.50:
+                        continue
+
+                    if pred_class == ContradictionClass.CORROBORATES:
+                        self.add_pairwise_edge(
+                            f_a.fact_id,
+                            f_b.fact_id,
+                            LinkType.CORROBORATES,
+                            weight=float(conf),
+                            delta=f"Corroboration ({f_a.value.raw_text} vs {f_b.value.raw_text})",
+                        )
+                        added += 1
+                    elif pred_class in tension_classes:
+                        self.add_pairwise_edge(
+                            f_a.fact_id,
+                            f_b.fact_id,
+                            LinkType.CONTRADICTS,
+                            weight=float(conf),
+                            is_tension_laser=True,
+                            delta=f"Divergence ({f_a.value.raw_text} vs {f_b.value.raw_text})",
+                        )
+                        added += 1
+                    elif pred_class in contextual_classes:
+                        self.add_pairwise_edge(
+                            f_a.fact_id,
+                            f_b.fact_id,
+                            LinkType.CONTEXTUAL_DIFF,
+                            weight=float(conf),
+                            delta=f"Context ({f_a.temporal.reference_period} vs {f_b.temporal.reference_period})",
+                        )
+                        added += 1
+        except Exception as e:
+            print(f"[GraphService] Bucketed edge linking notice: {e}")
+
+        return added
 
     def add_canonical_fact(self, fact: CanonicalFact):
         """Adds a Fact node along with its Document, Entity, and Metric nodes."""
