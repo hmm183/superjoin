@@ -167,3 +167,37 @@ export interface EvaluationReport {
   confusion_matrix: Record<string, Record<string, number>>;
   error_taxonomy: Record<string, { count: number; description: string; mitigation: string }>;
 }
+
+export interface DocumentRecord {
+  document_id: string;
+  filename: string;
+  title?: string;
+  dataset_group: string;
+  total_pages: number;
+  file_size_bytes: number;
+  extracted_facts_count: number;
+  is_system_protected?: boolean;
+}
+
+export interface ProviderHealthStatus {
+  privacy_mode: boolean;
+  active_cerebras_keys: number;
+  active_gemini_keys: number;
+  active_groq_keys: number;
+  local_config?: {
+    endpoint: string;
+    model: string;
+    has_api_key?: boolean;
+  };
+  providers: Record<
+    string,
+    {
+      active?: boolean;
+      status: string;
+      model?: string;
+      requests?: number;
+      errors?: number;
+      avg_latency_ms?: number;
+    }
+  >;
+}
