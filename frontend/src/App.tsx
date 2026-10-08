@@ -1,19 +1,76 @@
-import React, { useState, useEffect } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import './App.css';
+import { CommandPalette, type WorkspaceTab } from './components/CommandPalette';
+import { EvidenceGraphView } from './components/EvidenceGraphView';
+import { ModelLabView } from './components/ModelLabView';
 import { Navbar } from './components/Navbar';
-import { EvidenceGalaxy } from './components/EvidenceGalaxy';
-import { FactInvestigator } from './components/FactInvestigator';
-import { DocumentLens } from './components/DocumentLens';
-import { QueryStudio } from './components/QueryStudio';
-import { DocumentHub } from './components/DocumentHub';
-import { ExtractionLab } from './components/ExtractionLab';
-import { EvaluationLab } from './components/EvaluationLab';
-import { GroundedQueryModal } from './components/GroundedQueryModal';
-import type { EvidenceGalaxyGraph, CanonicalFact, GalaxyNode } from './types';
-import { Sparkles } from 'lucide-react';
+import type { BoundingBoxHint } from './components/PdfCanvasViewer';
+import { ProofDrawer, type ProofTarget } from './components/ProofDrawer';
+import {
+  ProviderSettingsModal,
+  type LocalModelConfig,
+  type LocalProbeResult,
+  type UserApiKeys,
+} from './components/ProviderSettingsModal';
+import { VerifyAskView } from './components/VerifyAskView';
+import { WorkbenchView } from './components/WorkbenchView';
+import { clientAi } from './lib/clientAiClient';
+import { STARTER_DOCUMENTS, type BenchmarkCase } from './lib/corpusCatalog';
+import type {
+  CanonicalFact,
+  DocumentRecord,
+  EvidenceGalaxyGraph,
+  ParserDisagreement,
+  ProviderHealthStatus,
+} from './types';
 
-export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<string>('galaxy');
-  const [selectedDemo, setSelectedDemo] = useState<string | null>(null);
+const LS_KEYS_STORAGE = 'eg_user_api_keys_v1';
+const LS_LOCAL_MODEL_STORAGE = 'eg_local_model_v1';
+
+function readStoredLocalModel(): LocalModelConfig {
+  try {
+    const raw = localStorage.getItem(LS_LOCAL_MODEL_STORAGE);
+    if (!raw) return { endpoint: 'http://localhost:11434/v1', model: 'llama3.2:3b', apiKey: '' };
+    const parsed = JSON.parse(raw) as Partial<LocalModelConfig>;
+    return {
+      endpoint: parsed.endpoint || 'http://localhost:11434/v1',
+      model: parsed.model || 'llama3.2:3b',
+      apiKey: parsed.apiKey || '',
+    };
+  } catch {
+    return { endpoint: 'http://localhost:11434/v1', model: 'llama3.2:3b', apiKey: '' };
+  }
+}
+
+function readStoredKeys(): { keys: UserApiKeys; remember: boolean } {
+  try {
+    const raw = localStorage.getItem(LS_KEYS_STORAGE);
+    if (!raw) return { keys: { cerebras: '', groq: '', gemini: '' }, remember: false };
+    const parsed = JSON.parse(raw) as Partial<UserApiKeys>;
+    return {
+      keys: {
+        cerebras: parsed.cerebras || '',
+        groq: parsed.groq || '',
+        gemini: parsed.gemini || '',
+      },
+      remember: true,
+    };
+  } catch {
+    return { keys: { cerebras: '', groq: '', gemini: '' }, remember: false };
+  }
+}
+
+function App() {
+  const initialStored = useMemo(() => readStoredKeys(), []);
+  const initialLocalModel = useMemo(() => readStoredLocalModel(), []);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('verify');
+  const [apiOnline, setApiOnline] = useState<boolean>(true);
+  const [workerDevice, setWorkerDevice] = useState<'webgpu' | 'wasm' | null>(null);
+  const [providerHealth, setProviderHealth] = useState<ProviderHealthStatus | null>(null);
+  const [userKeys, setUserKeys] = useState<UserApiKeys>(initialStored.keys);
+  const [localModelConfig, setLocalModelConfig] = useState<LocalModelConfig>(initialLocalModel);
+  const [rememberKeys, setRememberKeys] = useState<boolean>(initialStored.remember);
+
   const [graphData, setGraphData] = useState<EvidenceGalaxyGraph>({
     nodes: [],
     links: [],
@@ -21,205 +78,541 @@ export const App: React.FC = () => {
     total_facts: 0,
     corroboration_count: 0,
     contradiction_count: 0,
-    unresolved_count: 0
+    unresolved_count: 0,
   });
-  const [facts, setFacts] = useState<CanonicalFact[]>([]);
   const [selectedYear, setSelectedYear] = useState<number | null>(null);
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
-  const [privacyMode, setPrivacyMode] = useState<boolean>(false);
-  const [providerStatus, setProviderStatus] = useState<string>('GEMINI + GROQ OK');
-  const [isQueryModalOpen, setIsQueryModalOpen] = useState<boolean>(false);
+  const [facts, setFacts] = useState<CanonicalFact[]>([]);
+  const [documents, setDocuments] = useState<DocumentRecord[]>([]);
+  const [disagreements, setDisagreements] = useState<ParserDisagreement[]>([]);
 
-  // Document Lens Active Targets
-  const [lensDocId, setLensDocId] = useState<string>('02-delhivery-annual-report-fy24-excerpt.pdf');
-  const [lensPageNum, setLensPageNum] = useState<number>(36);
-  const [lensQuery, setLensQuery] = useState<string>('Adjusted EBITDA');
+  const [factAId, setFactAId] = useState<string>('');
+  const [factBId, setFactBId] = useState<string>('');
+  const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
+  const [workbenchDocId, setWorkbenchDocId] = useState<string>(STARTER_DOCUMENTS[0].id);
+  const [workbenchPage, setWorkbenchPage] = useState<number>(15);
 
-  // Fact Investigator Active Targets
-  const [investigatorFactA, setInvestigatorFactA] = useState<string>('');
-  const [investigatorFactB, setInvestigatorFactB] = useState<string>('');
+  const [proofTarget, setProofTarget] = useState<ProofTarget | null>(null);
+  const [cmdkOpen, setCmdkOpen] = useState<boolean>(false);
+  const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
+  const [pendingQuery, setPendingQuery] = useState<string | null>(null);
 
-  // Initial Load
-  const fetchGraph = (year: number | null) => {
-    const url = year ? `/api/galaxy/graph?max_year=${year}` : '/api/galaxy/graph';
-    fetch(url)
-      .then(res => res.json())
-      .then(data => setGraphData(data))
-      .catch(console.error);
-  };
+  const [notifications, setNotifications] = useState<string[]>([]);
+
+  const pushNotification = useCallback((msg: string) => {
+    setNotifications((prev) => [msg, ...prev].slice(0, 8));
+  }, []);
+
+  const refreshProviders = useCallback(async () => {
+    try {
+      const res = await fetch('/api/health/providers');
+      if (res.ok) {
+        setProviderHealth((await res.json()) as ProviderHealthStatus);
+      }
+    } catch {
+      // Ignore transient failure
+    }
+  }, []);
+
+  const refreshCorpus = useCallback(
+    async (yearFilter: number | null = selectedYear) => {
+      try {
+        const graphUrl =
+          yearFilter !== null ? `/api/galaxy/graph?max_year=${yearFilter}` : '/api/galaxy/graph';
+        const [hRes, gRes, fRes, dRes, disRes] = await Promise.all([
+          fetch('/health'),
+          fetch(graphUrl),
+          fetch('/api/facts'),
+          fetch('/api/documents'),
+          fetch('/api/disagreements'),
+        ]);
+
+        setApiOnline(hRes.ok);
+        if (gRes.ok) {
+          const loadedGraph = (await gRes.json()) as EvidenceGalaxyGraph;
+          setGraphData(loadedGraph);
+          if (fRes.ok) {
+            const loadedFacts = (await fRes.json()) as CanonicalFact[];
+            setFacts(loadedFacts);
+            const factIdSet = new Set(loadedFacts.map((f) => f.fact_id));
+            const firstPair = loadedGraph.links.find((l) => {
+              const s = typeof l.source === 'string' ? l.source : l.source?.id;
+              const t = typeof l.target === 'string' ? l.target : l.target?.id;
+              return s && t && factIdSet.has(s) && factIdSet.has(t);
+            });
+            setFactAId((prev) =>
+              prev && factIdSet.has(prev)
+                ? prev
+                : firstPair
+                  ? typeof firstPair.source === 'string'
+                    ? firstPair.source
+                    : firstPair.source.id
+                  : loadedFacts[0]?.fact_id || '',
+            );
+            setFactBId((prev) =>
+              prev && factIdSet.has(prev)
+                ? prev
+                : firstPair
+                  ? typeof firstPair.target === 'string'
+                    ? firstPair.target
+                    : firstPair.target.id
+                  : loadedFacts[1]?.fact_id || loadedFacts[0]?.fact_id || '',
+            );
+          }
+        } else if (fRes.ok) {
+          setFacts((await fRes.json()) as CanonicalFact[]);
+        }
+        if (dRes.ok) setDocuments((await dRes.json()) as DocumentRecord[]);
+        if (disRes.ok) setDisagreements((await disRes.json()) as ParserDisagreement[]);
+      } catch {
+        setApiOnline(false);
+      }
+    },
+    [selectedYear],
+  );
 
   useEffect(() => {
-    fetchGraph(selectedYear);
+    let cancelled = false;
+    const graphUrl =
+      selectedYear !== null ? `/api/galaxy/graph?max_year=${selectedYear}` : '/api/galaxy/graph';
+    Promise.all([
+      fetch('/health'),
+      fetch(graphUrl),
+      fetch('/api/facts'),
+      fetch('/api/documents'),
+      fetch('/api/disagreements'),
+    ])
+      .then(async ([hRes, gRes, fRes, dRes, disRes]) => {
+        if (cancelled) return;
+        setApiOnline(hRes.ok);
+        if (gRes.ok) {
+          const loadedGraph = (await gRes.json()) as EvidenceGalaxyGraph;
+          setGraphData(loadedGraph);
+          if (fRes.ok) {
+            const loadedFacts = (await fRes.json()) as CanonicalFact[];
+            setFacts(loadedFacts);
+            const factIdSet = new Set(loadedFacts.map((f) => f.fact_id));
+            const firstPair = loadedGraph.links.find((l) => {
+              const s = typeof l.source === 'string' ? l.source : l.source?.id;
+              const t = typeof l.target === 'string' ? l.target : l.target?.id;
+              return s && t && factIdSet.has(s) && factIdSet.has(t);
+            });
+            setFactAId((prev) =>
+              prev && factIdSet.has(prev)
+                ? prev
+                : firstPair
+                  ? typeof firstPair.source === 'string'
+                    ? firstPair.source
+                    : firstPair.source.id
+                  : loadedFacts[0]?.fact_id || '',
+            );
+            setFactBId((prev) =>
+              prev && factIdSet.has(prev)
+                ? prev
+                : firstPair
+                  ? typeof firstPair.target === 'string'
+                    ? firstPair.target
+                    : firstPair.target.id
+                  : loadedFacts[1]?.fact_id || loadedFacts[0]?.fact_id || '',
+            );
+          }
+        } else if (fRes.ok) {
+          setFacts((await fRes.json()) as CanonicalFact[]);
+        }
+        if (dRes.ok) setDocuments((await dRes.json()) as DocumentRecord[]);
+        if (disRes.ok) setDisagreements((await disRes.json()) as ParserDisagreement[]);
+      })
+      .catch(() => {
+        if (!cancelled) setApiOnline(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [selectedYear]);
 
   useEffect(() => {
-    // Fetch facts
-    fetch('/api/facts')
-      .then(res => res.json())
-      .then(data => {
-        setFacts(data);
-        if (data.length >= 2) {
-          setInvestigatorFactA(data[0].fact_id);
-          setInvestigatorFactB(data[1].fact_id);
-        }
-      })
-      .catch(console.error);
+    let cancelled = false;
+    const syncStoredKeys = async () => {
+      if (initialStored.keys.cerebras || initialStored.keys.groq || initialStored.keys.gemini) {
+        await fetch('/api/health/runtime-keys', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(initialStored.keys),
+        }).catch(() => {});
+      }
+      if (initialLocalModel.endpoint || initialLocalModel.model) {
+        await fetch('/api/health/local-model', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            endpoint: initialLocalModel.endpoint,
+            model: initialLocalModel.model,
+            api_key: initialLocalModel.apiKey,
+          }),
+        }).catch(() => {});
+      }
+      const res = await fetch('/api/health/providers').catch(() => null);
+      if (res && res.ok && !cancelled) {
+        setProviderHealth((await res.json()) as ProviderHealthStatus);
+      }
+    };
+    void syncStoredKeys();
 
-    // Fetch provider status
-    fetch('/api/health/providers')
-      .then(res => res.json())
-      .then(data => {
-        setPrivacyMode(data.privacy_mode);
-        const cerebrasStat = data.providers?.cerebras?.status?.includes('QUOTA') ? 'CEREBRAS: QUOTA' : 'CEREBRAS OK';
-        setProviderStatus(`${cerebrasStat} • GROQ 65ms • GEMINI OK`);
+    clientAi
+      .probe()
+      .then((info) => {
+        if (!cancelled) setWorkerDevice(info.device);
       })
-      .catch(console.error);
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [initialStored, initialLocalModel]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdkOpen((v) => !v);
+      } else if (e.key === 'Escape') {
+        setSettingsOpen(false);
+        setCmdkOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const handleTogglePrivacy = () => {
-    const nextVal = !privacyMode;
-    fetch('/api/health/privacy-mode', {
+  const totalPagesByDoc = useMemo(() => {
+    const map: Record<string, number> = {};
+    documents.forEach((d) => {
+      map[d.document_id] = d.total_pages;
+    });
+    return map;
+  }, [documents]);
+
+  const activeKeyCount = useMemo(() => {
+    if (!providerHealth) return 0;
+    return (
+      (providerHealth.active_cerebras_keys || 0) +
+      (providerHealth.active_groq_keys || 0) +
+      (providerHealth.active_gemini_keys || 0)
+    );
+  }, [providerHealth]);
+
+  const handleToggleOffline = useCallback(
+    async (offline: boolean) => {
+      const res = await fetch('/api/health/privacy-mode', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: offline }),
+      });
+      if (res.ok) await refreshProviders();
+    },
+    [refreshProviders],
+  );
+
+  const handleReloadEnv = useCallback(async () => {
+    const res = await fetch('/api/health/reload-env', { method: 'POST' });
+    if (res.ok) {
+      const data = (await res.json()) as { status?: ProviderHealthStatus };
+      if (data.status) setProviderHealth(data.status);
+    }
+  }, []);
+
+  const handleSaveUserKeys = useCallback(async (keys: UserApiKeys, remember: boolean) => {
+    setUserKeys(keys);
+    setRememberKeys(remember);
+    if (remember) {
+      localStorage.setItem(LS_KEYS_STORAGE, JSON.stringify(keys));
+    } else {
+      localStorage.removeItem(LS_KEYS_STORAGE);
+    }
+    const res = await fetch('/api/health/runtime-keys', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: nextVal })
-    })
-      .then(res => res.json())
-      .then(data => {
-        setPrivacyMode(data.privacy_mode);
-        setProviderStatus('CEREBRAS: QUOTA • GROQ 65ms • GEMINI OK');
+      body: JSON.stringify(keys),
+    });
+    if (res.ok) {
+      setProviderHealth((await res.json()) as ProviderHealthStatus);
+    }
+  }, []);
+
+  const handleClearUserKeys = useCallback(async () => {
+    setUserKeys({ cerebras: '', groq: '', gemini: '' });
+    setRememberKeys(false);
+    localStorage.removeItem(LS_KEYS_STORAGE);
+    const res = await fetch('/api/health/runtime-keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clear: true }),
+    });
+    if (res.ok) {
+      setProviderHealth((await res.json()) as ProviderHealthStatus);
+    }
+  }, []);
+
+  const handleSaveLocalConfig = useCallback(async (cfg: LocalModelConfig) => {
+    setLocalModelConfig(cfg);
+    try {
+      localStorage.setItem(LS_LOCAL_MODEL_STORAGE, JSON.stringify(cfg));
+    } catch {
+      // ignore storage quota
+    }
+    const res = await fetch('/api/health/local-model', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        endpoint: cfg.endpoint,
+        model: cfg.model,
+        api_key: cfg.apiKey,
+      }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { status?: ProviderHealthStatus };
+      if (data.status) setProviderHealth(data.status);
+    }
+  }, []);
+
+  const handleTestLocalConfig = useCallback(
+    async (cfg: LocalModelConfig): Promise<LocalProbeResult> => {
+      const res = await fetch('/api/health/local-model/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpoint: cfg.endpoint,
+          model: cfg.model,
+          api_key: cfg.apiKey,
+        }),
       });
-  };
+      if (!res.ok) {
+        return {
+          reachable: false,
+          endpoint: cfg.endpoint,
+          selected_model: cfg.model,
+          models: [],
+          error: `HTTP ${res.status}`,
+        };
+      }
+      const data = (await res.json()) as {
+        probe: LocalProbeResult;
+        status?: ProviderHealthStatus;
+      };
+      if (data.status) setProviderHealth(data.status);
+      return data.probe;
+    },
+    [],
+  );
 
-  const handleNodeSelect = (node: GalaxyNode) => {
-    setSelectedNodeId(node.id);
-    if (node.document_id && node.page_number) {
-      setLensDocId(node.document_id);
-      setLensPageNum(node.page_number);
-      setLensQuery(node.label.split(':')[0] || 'EBITDA');
-    }
-    // If it's a fact, select it in the investigator
-    if (node.node_type === 'FACT') {
-      setInvestigatorFactA(node.id);
-      setActiveTab('investigator');
-    }
-  };
+  const handleChangeSelectedDocIds = useCallback(
+    (nextIds: string[]) => {
+      setSelectedDocIds(nextIds);
+      if (nextIds.length > 0 && !nextIds.includes(workbenchDocId)) {
+        const firstId = nextIds[0];
+        const starterMeta = STARTER_DOCUMENTS.find((s) => s.id === firstId);
+        setWorkbenchDocId(firstId);
+        setWorkbenchPage(starterMeta?.targetPages[0] || 1);
+      }
+    },
+    [workbenchDocId],
+  );
 
-  const handleOpenLens = (docId: string, pageNum: number, query: string) => {
-    setLensDocId(docId);
-    setLensPageNum(pageNum);
-    setLensQuery(query);
-    setActiveTab('lens');
-  };
+  const handleOpenProof = useCallback(
+    (
+      docId: string,
+      page: number,
+      title?: string,
+      quote?: string,
+      bbox?: BoundingBoxHint | null,
+    ) => {
+      setProofTarget({ docId, page, title, quote, bbox: bbox || null });
+    },
+    [],
+  );
 
-  const handleSelectDemo = (demoId: string) => {
-    setSelectedDemo(demoId);
-    setActiveTab('query');
-  };
+  const handleOpenWorkbench = useCallback((docId: string, page: number) => {
+    setWorkbenchDocId(docId);
+    setWorkbenchPage(page);
+    setActiveTab('workbench');
+  }, []);
+
+  const handleInspectFactInGraph = useCallback(
+    (targetFactId: string) => {
+      const edge = graphData.links.find((l) => {
+        const s = typeof l.source === 'string' ? l.source : l.source?.id;
+        const t = typeof l.target === 'string' ? l.target : l.target?.id;
+        return s === targetFactId || t === targetFactId;
+      });
+      if (edge) {
+        const s = typeof edge.source === 'string' ? edge.source : edge.source.id;
+        const t = typeof edge.target === 'string' ? edge.target : edge.target.id;
+        const neighbor = s === targetFactId ? t : s;
+        if (facts.some((f) => f.fact_id === neighbor)) {
+          setFactAId(targetFactId);
+          setFactBId(neighbor);
+          setActiveTab('graph');
+          return;
+        }
+      }
+      setFactAId(targetFactId);
+      setActiveTab('graph');
+    },
+    [graphData.links, facts],
+  );
+
+  const handleInspectCasePair = useCallback(
+    (caseQueryOrKeyword: string, fallbackA: string, fallbackB: string) => {
+      const kw = caseQueryOrKeyword.toLowerCase();
+      const stem = kw.includes('cpi') ? 'cpi' : kw.includes('gdp') ? 'gdp' : 'ebitda';
+      const matchingFacts = facts.filter(
+        (f) =>
+          f.predicate.name.toLowerCase().includes(stem) ||
+          f.provenance.raw_snippet.toLowerCase().includes(stem),
+      );
+      if (matchingFacts.length >= 2) {
+        const docA = matchingFacts[0];
+        const docB =
+          matchingFacts.find((m) => m.provenance.document_id !== docA.provenance.document_id) ||
+          matchingFacts[1];
+        setFactAId(docA.fact_id);
+        setFactBId(docB.fact_id);
+      } else if (facts.length >= 2) {
+        setFactAId(facts[0].fact_id);
+        setFactBId(facts[1].fact_id);
+      } else {
+        setFactAId(fallbackA);
+        setFactBId(fallbackB);
+      }
+      setActiveTab('graph');
+    },
+    [facts],
+  );
+
+  const handleRunBenchmarkCase = useCallback((bench: BenchmarkCase) => {
+    setPendingQuery(bench.query);
+    setActiveTab('verify');
+  }, []);
 
   return (
-    <div className="app-container">
-      {/* Universal Top Header */}
+    <div className="app-shell">
       <Navbar
         activeTab={activeTab}
-        setActiveTab={setActiveTab}
-        privacyMode={privacyMode}
-        onTogglePrivacy={handleTogglePrivacy}
-        onSelectDemo={handleSelectDemo}
-        providerStatus={providerStatus}
+        onTabChange={setActiveTab}
+        apiOnline={apiOnline}
+        privacyMode={Boolean(providerHealth?.privacy_mode)}
+        activeKeyCount={activeKeyCount}
+        workerDevice={workerDevice}
+        notifications={notifications}
+        onOpenCommandPalette={() => setCmdkOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onTogglePrivacyQuick={() => void handleToggleOffline(!providerHealth?.privacy_mode)}
       />
 
-      {/* Main Interactive Workspace Area */}
-      <main className="main-content">
-        {activeTab === 'galaxy' && (
-          <EvidenceGalaxy
+      <main className="app-viewport">
+        {activeTab === 'verify' && (
+          <VerifyAskView
+            documents={documents}
+            selectedDocIds={selectedDocIds}
+            onChangeSelectedDocIds={handleChangeSelectedDocIds}
+            userKeys={userKeys}
+            privacyMode={Boolean(providerHealth?.privacy_mode)}
+            onCorpusChanged={() => refreshCorpus(selectedYear)}
+            onNotify={pushNotification}
+            onOpenProof={handleOpenProof}
+            onNavigateTab={setActiveTab}
+            onInspectCasePair={handleInspectCasePair}
+            onOpenSettings={() => setSettingsOpen(true)}
+            pendingQuery={pendingQuery}
+            onConsumePendingQuery={() => setPendingQuery(null)}
+          />
+        )}
+
+        {activeTab === 'workbench' && (
+          <WorkbenchView
+            documents={documents}
+            selectedDocIds={selectedDocIds}
+            facts={facts}
+            disagreements={disagreements}
+            selectedDocId={
+              selectedDocIds.length > 0 && !selectedDocIds.includes(workbenchDocId)
+                ? selectedDocIds[0]
+                : workbenchDocId
+            }
+            selectedPage={workbenchPage}
+            onSelectDoc={(docId, pg) => {
+              setWorkbenchDocId(docId);
+              setWorkbenchPage(pg ?? 1);
+            }}
+            onSelectPage={setWorkbenchPage}
+            onInspectFactInGraph={handleInspectFactInGraph}
+          />
+        )}
+
+        {activeTab === 'graph' && (
+          <EvidenceGraphView
             graphData={graphData}
+            facts={facts}
+            selectedDocIds={selectedDocIds}
             selectedYear={selectedYear}
             onYearChange={setSelectedYear}
-            onNodeSelect={handleNodeSelect}
-            selectedNodeId={selectedNodeId}
-          />
-        )}
-
-        {activeTab === 'investigator' && (
-          <FactInvestigator
-            facts={facts}
-            initialFactAId={investigatorFactA}
-            initialFactBId={investigatorFactB}
-            onOpenDocumentLens={handleOpenLens}
-            onSendToActiveLearning={() => setActiveTab('evaluation')}
-          />
-        )}
-
-        {activeTab === 'lens' && (
-          <DocumentLens
-            documentId={lensDocId}
-            pageNumber={lensPageNum}
-            highlightQuery={lensQuery}
-            onPageChange={(docId, page) => {
-              setLensDocId(docId);
-              setLensPageNum(page);
+            factAId={factAId}
+            factBId={factBId}
+            onSelectPair={(fA, fB) => {
+              setFactAId(fA);
+              setFactBId(fB);
             }}
+            onOpenProof={handleOpenProof}
           />
         )}
 
-        <div style={{ display: activeTab === 'query' ? 'flex' : 'none', width: '100%', height: '100%' }}>
-          <QueryStudio
-            onNavigateTab={(tab, extra) => {
-              if (extra?.docId && extra?.page) {
-                setLensDocId(extra.docId);
-                setLensPageNum(extra.page);
-              }
-              if (extra?.factA && extra?.factB) {
-                setInvestigatorFactA(extra.factA);
-                setInvestigatorFactB(extra.factB);
-              } else if (extra?.factA) {
-                setInvestigatorFactA(extra.factA);
-              }
-              setActiveTab(tab);
-            }}
-            initialDemo={selectedDemo}
+        {activeTab === 'lab' && (
+          <ModelLabView
+            providerHealth={providerHealth}
+            onRefreshProviderHealth={refreshProviders}
+            onOpenSettings={() => setSettingsOpen(true)}
           />
-        </div>
-
-        {activeTab === 'hub' && (
-          <DocumentHub
-            onOpenDocumentLens={(docId, page) => {
-              setLensDocId(docId);
-              setLensPageNum(page);
-              setActiveTab('lens');
-            }}
-          />
-        )}
-
-        {activeTab === 'extraction' && (
-          <ExtractionLab onOpenInLens={handleOpenLens} />
-        )}
-
-        {activeTab === 'evaluation' && (
-          <EvaluationLab />
-        )}
-
-        {/* Floating Hallucination Firewall & Query Trigger */}
-        {activeTab !== 'query' && activeTab !== 'hub' && (
-          <button
-            onClick={() => setIsQueryModalOpen(true)}
-            className="floating-firewall-btn"
-          >
-            <div style={{ width: '24px', height: '24px', borderRadius: '8px', background: '#4F46E5', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-              <Sparkles size={14} style={{ color: '#FFFFFF' }} />
-            </div>
-            <span style={{ letterSpacing: '0.3px' }}>Graph Query & Firewall</span>
-          </button>
         )}
       </main>
 
-      {/* Grounded Query & Hallucination Firewall Modal */}
-      <GroundedQueryModal
-        isOpen={isQueryModalOpen}
-        onClose={() => setIsQueryModalOpen(false)}
+      <ProofDrawer
+        target={proofTarget}
+        totalPagesByDoc={totalPagesByDoc}
+        onClose={() => setProofTarget(null)}
+        onPageChange={(nextPg) =>
+          setProofTarget((prev) => (prev ? { ...prev, page: nextPg, bbox: null } : null))
+        }
+        onOpenWorkbench={handleOpenWorkbench}
+      />
+
+      <CommandPalette
+        open={cmdkOpen}
+        onClose={() => setCmdkOpen(false)}
+        documents={documents}
+        facts={facts}
+        disagreements={disagreements}
+        onNavigateTab={setActiveTab}
+        onOpenProof={handleOpenProof}
+        onRunBenchmarkCase={handleRunBenchmarkCase}
+        onInspectFact={handleInspectFactInGraph}
+      />
+
+      <ProviderSettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        providerHealth={providerHealth}
+        userKeys={userKeys}
+        localConfig={localModelConfig}
+        rememberInBrowser={rememberKeys}
+        onSaveUserKeys={handleSaveUserKeys}
+        onClearUserKeys={handleClearUserKeys}
+        onSaveLocalConfig={handleSaveLocalConfig}
+        onTestLocalConfig={handleTestLocalConfig}
+        onReloadEnv={handleReloadEnv}
+        onToggleOffline={handleToggleOffline}
       />
     </div>
   );
-};
+}
 
 export default App;
