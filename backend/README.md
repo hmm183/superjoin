@@ -1,189 +1,130 @@
 # Evidence Galaxy — Backend Service (FastAPI + Python)
 
-The backend for Evidence Galaxy is a high-performance, asynchronous Python service built with FastAPI, PyMuPDF, Scikit-learn, LightGBM, and NetworkX. It is responsible for document ingestion, coordinate-level layout geometry extraction, mathematical scale and unit harmonization, knowledge graph construction, pairwise fact-relationship classification, and resilient multi-provider LLM synthesis.
+The backend service powers document ingestion, coordinate-grounded fact extraction, NetworkX / Neo4j knowledge graph storage, 12-D LightGBM contradiction classification, hybrid passage/vector RAG with on-demand visual report synthesis, and multi-provider + local LLM routing.
 
 ---
 
-## 🏛️ System Architecture & Data Pipeline
+## System Architecture
 
-```
-                               ┌────────────────────────┐
-                               │  Raw PDF Documents     │
-                               │ (Annual Reports, etc.) │
-                               └───────────┬────────────┘
-                                           │
-                                           ▼
-                              ┌──────────────────────────┐
-                              │  PyMuPDF (fitz) Ingestor │
-                              │ • Vector block parsing   │
-                              │ • Word-level coordinates │
-                              │ • 150 DPI page rendering │
-                              └────────────┬─────────────┘
-                                           │
-                   ┌───────────────────────┴───────────────────────┐
-                   ▼                                               ▼
-       ┌───────────────────────┐                       ┌───────────────────────┐
-       │ Entity & Scale Normal │                       │ Feature Vectorizer    │
-       │ • 1 Cr = 10 M = 10^7  │                       │ • Value ratios & logs │
-       │ • Alias resolution    │                       │ • Temporal distance   │
-       └───────────┬───────────┘                       └───────────┬───────────┘
-                   │                                               │
-                   └───────────────────────┬───────────────────────┘
-                                           ▼
-                              ┌──────────────────────────┐
-                              │ In-Memory Knowledge Graph│
-                              │ (NetworkX MultiDiGraph)  │
-                              │ • Documents, Pages, Facts│
-                              │ • Corroborates / Clashes │
-                              └────────────┬─────────────┘
-                                           │
-                   ┌───────────────────────┴───────────────────────┐
-                   ▼                                               ▼
-       ┌───────────────────────┐                       ┌───────────────────────┐
-       │ LightGBM Classifier   │                       │ Grounded QA Service   │
-       │ • 12-class taxonomy   │                       │ • Groq/Gemini/Cerebras│
-       │ • Uncertainty sampling│                       │ • Bounding box quotes │
-       └───────────────────────┘                       └───────────┬───────────┘
-                                                                   │
-                                                                   ▼
-                                                       ┌───────────────────────┐
-                                                       │Hallucination Firewall │
-                                                       │• Claim verification   │
-                                                       │• Grounding index (GCI)│
-                                                       └───────────────────────┘
+```mermaid
+flowchart TB
+    Client["React Client / Web Worker<br/>(pdfjs-dist + TrOCR + MiniLM)"]
+    Client -->|"/api/documents/ingest-extracted<br/>/api/query/grounded"| Router["FastAPI Router<br/>(backend/app/api/router.py)"]
+
+    Router --> Ingestor["DocumentIngestor<br/>(document_ingestor.py)"]
+    Ingestor --> Extractor["FactExtractor<br/>(fact_extractor.py)"]
+    Ingestor --> MultiParser["MultiParserEngine<br/>(PyMuPDF vs pdfplumber vs TrOCR)"]
+    Extractor --> Graph["GraphService<br/>(NetworkX + optional Neo4j)"]
+
+    Graph --> Classifier["LightGBM Classifier<br/>(ml/classifier.py + active_learning.py)"]
+    Router --> QA["GroundedQAService<br/>(grounded_qa_service.py)"]
+    QA --> Firewall["HallucinationFirewall<br/>(hallucination_firewall.py)"]
+    QA --> Gateway["ModelGateway<br/>(Cerebras -> Groq -> Gemini -> Local -> Extractive)"]
 ```
 
 ---
 
-## 🔬 Core Engineering Modules
+## Core Modules
 
-### 1. Document Ingestor (`backend/app/services/document_ingestor.py`)
-- **Native Vector Parsing**: Uses PyMuPDF (`fitz`) to extract text blocks and word-level bounding boxes `(x0, y0, x1, y1)` normalized to the document viewport dimensions.
-- **Page Preview Rasterization**: Renders PDF pages to 150 DPI RGB PNG artifacts into `data/page_previews/` for instantaneous serving (< 2ms) to the frontend inspection canvas.
-- **In-Memory Block Caching**: High-traffic pages (e.g. key tables in the Delhivery Annual Report and Economic Survey) are pre-warmed into an in-memory OCR cache (`_ocr_cache`) so repeated page inspections execute in sub-millisecond time.
+### 1. Document Ingestor & Dual-Parser Collision Capture (`services/document_ingestor.py`)
+- **Starter & Server Uploads**: Indexes canonical filings under `data/starter-datasets/` and direct PDF uploads with SHA-256 deduplication, PyMuPDF word/line bounding boxes, and 150 DPI preview PNG caching.
+- **Client-Extracted Ingestion (`register_client_extracted_document`)**: Accepts compact page payloads (`ClientExtractedIngestRequest`) parsed in the browser by `pdfjs-dist` and client ONNX workers (`text`, `blocks`, `tables`, `ocr_text`, `embedding`), extracts `CanonicalFact` nodes with matched bounding boxes, updates `grounded_qa_service.page_index`, and links candidate graph edges.
+- **Live OCR Disagreement Detection**: Flags low-vector/scanned pages (`vector_text_len < 60`) recovered via client TrOCR alongside existing PyMuPDF vs `pdfplumber` multi-tier header/footnote collisions.
+- **PDF Byte Streaming**: Serves starter or uploaded PDF files via `GET /api/documents/{doc_id}/pdf` for direct browser `pdfjs-dist` rendering.
 
-### 2. Entity Resolution & Scale Harmonization (`backend/app/ml/entity_resolver.py` & `feature_extractor.py`)
-- **Canonical Entity Matching**: Resolves varied entity surface forms (e.g. `"Delhivery Limited"`, `"Delhivery Pvt. Ltd."`, `"DLHV"`, `"The Company"`) into canonical IDs using token overlap and Levenshtein distance metrics.
-- **Deterministic Scale Multiplier**: Reconciles Indian financial numbering conventions with Western conventions:
-  - $\text{Crore} = 10,000,000$ ($10^7$)
-  - $\text{Million} = 1,000,000$ ($10^6$)
-  - $\text{Billion} = 1,000,000,000$ ($10^9$)
-  - $\text{Lakh} = 100,000$ ($10^5$)
-- **Ratio Parity Evaluation**: Evaluates whether two reported numbers represent identical underlying economic figures:
-  $$\text{Scale Ratio} = \frac{\min(V_A \times M_A, V_B \times M_B)}{\max(V_A \times M_A, V_B \times M_B)}$$
-  For ₹126.6 Cr vs ₹1,266 Mn:
-  $$\frac{126.6 \times 10^7}{1266 \times 10^6} = \frac{1,266,000,000}{1,266,000,000} = 1.0000 \quad (0\%\text{ delta})$$
+### 2. Grounded QA & Visual Report Engine (`services/grounded_qa_service.py`)
+- **Passage-Aware Scoped Retrieval (`search_corpus`)**: Combines exact/partial token weighting, title matching, numeric density, and MiniLM embedding cosine similarity (`query_embedding`), strictly filtered to `doc_ids` when selected and balanced across multi-PDF selections.
+- **Visual-On-Demand Intent Gating (`_wants_visual_request`)**:
+  - Standard queries return concise, cited Markdown answers (`charts = []`, `kpis = []`) without unrequested graphics.
+  - Visuals and KPIs are generated only when requested (`Visual report` mode or explicit chart/piechart/barchart/linechart/graph/plot/diagram/report intent), with `_infer_requested_chart_type` normalizing `piechart`/`pie` $\rightarrow$ `donut`, `barchart` $\rightarrow$ `bar`, and `linechart` $\rightarrow$ `line`.
+  - **Anti-Recycling & Full 1–2 Page Context**: Uses a `6,500`-char excerpt budget when retrieving 1–2 pages (preventing truncated single-page syllabi), strips prior assistant tables/metrics from conversation history during visual turns, and falls back cleanly from LLM `report_json` $\rightarrow$ Markdown table extraction $\rightarrow$ deterministic numeric series.
+- **Untruncated Page QA (`answer_page_query`)**: Compacts vertical whitespace and supplies up to `12,000` characters of full-page text to the LLM so long multi-part tables (such as Delhivery Prospectus Page 13 shareholders `1`–`12`) count every row accurately in formatted Markdown.
 
-### 3. In-Memory Knowledge Graph Engine (`backend/app/services/graph_service.py`)
-- Maintains an in-memory directed multi-graph using `networkx.MultiDiGraph`:
-  - **Nodes**: `DocumentNode` (hash, sector, page count), `PageNode` (preview URI, dimensions), `EntityNode` (canonical ID, aliases), `FactNode` (claim, predicate, value, unit, period, coordinates).
-  - **Edges**: `EXTRACTED_FROM`, `MENTIONS`, `CORROBORATES`, `CONTRADICTS`, `SUPERSEDES`, `DERIVED_FROM`.
-- Supports multi-hop graph traversal to discover indirect relationships and contradictions across documents.
-- Optional live synchronization to **Neo4j AuraDB** via `NEO4J_URI` for persistent cloud graph querying.
+### 3. Multi-Provider & Configurable Local Model Gateway (`services/model_gateway.py`)
+- **Failover Chain**:
+  - **Online mode**: `Cerebras (gpt-oss-120b)` $\rightarrow$ `Groq (llama-3.3-70b-versatile / openai/gpt-oss-120b / llama-3.1-8b-instant)` $\rightarrow$ `Gemini (gemini-2.0-flash / 1.5-flash)` $\rightarrow$ **Local LLM** $\rightarrow$ **Offline Extractive Synthesizer**.
+  - **Privacy / Offline mode**: Bypasses all external cloud APIs and routes exclusively to your configured local LLM with deterministic `Offline Extractive` backup.
+- **Hot-Reload & Per-Request Keys**: Supports up to 5 `.env` keys per provider (`reload_env_keys`), runtime memory overrides (`set_runtime_keys`), and per-request browser keys (`api_keys`).
+- **Custom Local Runtime Support**:
+  - `set_local_config(endpoint, model, api_key, reset)` accepts Ollama (`:11434/v1`), LM Studio (`:1234/v1`), llama.cpp (`:8080/v1`), vLLM (`:8000/v1`), or custom OpenAI-compatible URLs (`_local_base_and_urls` normalizes `/v1/chat/completions` cleanly).
+  - `probe_local_models()` checks both `/v1/models` and Ollama `/api/tags` to list available local models.
 
-### 4. Fact Relationship Classifier & Active Learning (`backend/app/ml/classifier.py` & `active_learning.py`)
-- **Multi-Modal Feature Vector**: Evaluates pairs of facts across 6 pairwise dimensions:
-  1. `value_ratio`: $\min(V_A, V_B) / \max(V_A, V_B)$
-  2. `log_diff`: $|\log_{10}(V_A + \epsilon) - \log_{10}(V_B + \epsilon)|$
-  3. `unit_scale_match`: Boolean indicating whether normalized base units are equivalent.
-  4. `temporal_distance_months`: Absolute delta between reporting period endpoints.
-  5. `entity_overlap_jaccard`: Jaccard similarity between entity surface forms.
-  6. `text_similarity`: Lexical and semantic similarity of surrounding text excerpts.
-- **Model**: Trained LightGBM multi-class model (`lgb.LGBMClassifier`) outputting calibrated probabilities across the 12-class contradiction taxonomy (`CORROBORATES`, `GENUINE_CONTRADICTION`, `DEFINITION_MISMATCH`, `FORECAST_ACTUAL_MISMATCH`, etc.).
-- **Active Learning**: Uses entropy sampling to identify uncertain fact comparisons on the decision boundary and surface them for human-in-the-loop review.
-
-### 5. Multi-Provider LLM Gateway (`backend/app/services/model_gateway.py`)
-- **Direct REST Architecture**: Executes direct asynchronous HTTP calls over `httpx` to **Groq**, **Google Gemini**, and **Cerebras** without heavy third-party vendor SDKs.
-- **Round-Robin Multi-Key Pool**: Rotates through up to 5 API keys per provider to seamlessly absorb rate limits (`429`) and quota throttling.
-- **Fallback Hierarchy**: Routes requests via: Cerebras (ultra-low latency ~18ms) $\rightarrow$ Groq (Llama-3.3-70b ~65ms) $\rightarrow$ Google Gemini (Gemini Flash ~140ms).
-- **Privacy Mode**: When `PRIVACY_MODE=true`, all cloud LLM routing is disabled, and requests are directed to a local air-gapped Ollama instance (`http://localhost:11434/v1`).
-
-### 6. Hallucination Firewall (`backend/app/services/hallucination_firewall.py`)
-- Intercepts generated answers from the LLM gateway.
-- Extracts asserted numerical figures and entity claims using regular expression pattern matching.
-- Validates each claim against indexed knowledge graph nodes, assigning verification badges (`VERIFIED_BY_GRAPH`, `UNRESOLVED_CLAIM`) and calculating the Grounding Confidence Index (GCI).
+### 4. Knowledge Graph, 12-D Classifier & Hallucination Firewall
+- **`services/graph_service.py`**: In-memory `networkx.MultiDiGraph` with optional Neo4j AuraDB sync (`NEO4J_URI`), temporal year filtering (`max_year`), and deterministic cross-document candidate linking.
+- **`ml/feature_extractor.py` & `ml/classifier.py`**: Computes the 12-D numeric/scale/temporal/lexical feature vector and predicts across 12 relational classes (`CORROBORATES`, `GENUINE_CONTRADICTION`, `TIME_MISMATCH`, `SCOPE_MISMATCH`, `DEFINITION_MISMATCH`, etc.) plus causal hypothesis cards and `"What Would Change My Mind"` criteria.
+- **`services/hallucination_firewall.py`**: Audits numeric assertions in synthesized replies against indexed facts to compute `grounding_score` and claim verification statuses.
 
 ---
 
-## 📡 REST API Documentation & Swagger UI
+## REST API Reference
 
-FastAPI automatically generates interactive, OpenAPI-compliant documentation for all endpoints in real time:
+Interactive docs are available when running locally at `/docs` (Swagger UI) and `/redoc`.
 
-- **Interactive Swagger UI**: [http://localhost:8001/docs](http://localhost:8001/docs)
-- **ReDoc Schema Explorer**: [http://localhost:8001/redoc](http://localhost:8001/redoc)
-- **Raw OpenAPI JSON Spec**: [http://localhost:8001/openapi.json](http://localhost:8001/openapi.json)
-
-### Primary Endpoint Overview:
-- `GET /api/facts`: Retrieves all dynamically extracted canonical facts from the active Knowledge Graph.
-- `POST /api/facts/compare`: Performs pairwise feature extraction and LightGBM relationship inference (`{ fact_a_id, fact_b_id }`). Returns clean HTTP 404 if either fact ID does not exist in the active graph.
-- `POST /api/query/grounded`: Corpus-level RAG with sub-pixel bounding-box citations and Hallucination Firewall verification.
-- `GET /api/galaxy/graph`: Multi-period 3D Evidence Galaxy graph topology with optional temporal filtering (`?max_year=2024`).
-- `GET /api/disagreements`: Real dual-parser (PyMuPDF vs pdfplumber) layout and scale conflict detections.
-- `POST /api/documents/upload`: Uploads and indexes arbitrary PDFs, running dynamic fact extraction into the graph.
-- `GET /api/documents/{doc_id}/page/{page_num}/preview`: Renders high-DPI page preview PNG.
-- `GET /api/health`: Health status of model gateways, active providers, and in-memory graph node count.
-
----
-
-## ⚠️ Limitations and Next Steps
-
-### Limitations:
-1. **Scanned Documents**: The current vector text stream pipeline operates on digital PDFs with text layers. Image-only PDFs require an upstream OCR pass (e.g. Tesseract or EasyOCR).
-2. **Multi-Page Tables**: Complex tabular disclosures spanning across 4+ pages without header repetition can experience loss of parent column context.
-3. **Currency Conversion**: Normalization harmonizes scales within the same currency (e.g. ₹ Crore vs ₹ Lakh vs ₹ Million) but relies on spot rates for cross-currency reconciliation.
-
-### Next Steps:
-- **Vision-Language Model Table Parsing**: Integrate native 2D crop parsing with vision models for unstructured and borderless tables.
-- **Graph Neural Network (GNN)**: Train relational GNNs over multi-hop citation chains to resolve complex corporate entity structures.
-
----
-
-## 🤖 Disclosure of AI Tools Used
-
-In compliance with assignment guidelines, the following AI tools and models were utilized during research, development, and testing:
-- **Claude & Gemini (Coding Assistance)**: Used for architecture design brainstorming, TypeScript interface typing, and test fixture generation.
-- **Edge-TTS (Neural Narration)**: Used `en-US-ChristopherNeural` for clear, professional narration in the submitted demo video.
-- **LightGBM (GBDT Classifier)**: Custom 12-class tabular machine learning model trained on weak supervision features for sub-millisecond pairwise relationship inference.
-- **Groq & Cerebras Gateways**: Direct REST integrations for high-speed inference in the grounded QA pipeline.
+| Method & Endpoint | Description |
+|---|---|
+| `GET /health` | Liveness status check (`{"status": "healthy"}`). |
+| `GET /api/galaxy/graph` | Full or year-filtered (`?max_year=YYYY`) Evidence Galaxy nodes & edges. |
+| `GET /api/facts` | List all extracted canonical facts in the knowledge graph. |
+| `GET /api/facts/{fact_id}` | Inspect single fact provenance & value (`404` if missing). |
+| `POST /api/facts/compare` | Run 12-D LightGBM inference & causal hypothesis generation (`{ fact_a_id, fact_b_id }`). |
+| `GET /api/disagreements` | Return parser collisions (`PyMuPDF` vs `pdfplumber` and client TrOCR vs vector). |
+| `GET /api/documents` | List indexed starter and user-uploaded document records. |
+| `POST /api/documents/upload` | Server-side PDF upload and graph extraction. |
+| `POST /api/documents/ingest-extracted` | Ingest browser-extracted pages, bounding boxes, tables, and embeddings. |
+| `GET /api/documents/{doc_id}/pdf` | Stream raw PDF bytes for client `pdfjs-dist` rendering. |
+| `DELETE /api/documents/{doc_id}` | Delete uploaded PDFs (`403` for protected starter filings). |
+| `GET /api/documents/{doc_id}/page/{page_num}/preview` | Render/serve 150 DPI page PNG preview. |
+| `GET /api/documents/{doc_id}/page/{page_num}/coordinate` | Search page text for bounding-box coordinates (`?query=...`). |
+| `GET /api/documents/{doc_id}/page/{page_num}/ocr-blocks` | Return cached vector/OCR blocks and extracted tables for a page. |
+| `POST /api/documents/{doc_id}/page/{page_num}/ask` | Full-page (`12,000`-char context) Markdown Page Q&A + highlight bbox. |
+| `POST /api/query/grounded` | Scoped RAG synthesis (`query`, `doc_ids`, `query_embedding`, `conversation_history`, `api_keys`, `analysis_mode`, `include_visuals`). |
+| `GET /api/ml/eval` | Return LightGBM gold-set benchmark report and confusion matrix. |
+| `GET /api/ml/active-learning/queue` | List high-uncertainty candidate pairs awaiting human adjudication. |
+| `POST /api/ml/active-learning/adjudicate` | Submit human label (`{ queue_id, human_label, notes }`). |
+| `POST /api/ml/active-learning/retrain` | Retrain LightGBM classifier incrementally on adjudicated feedback. |
+| `GET /api/health/providers` | Active key counts, privacy status, local model config, and provider telemetry. |
+| `POST /api/health/privacy-mode` | Toggle Offline / Privacy mode (`{ enabled }`). |
+| `POST /api/health/reload-env` | Hot-reload `.env` API keys from disk without server restart. |
+| `POST /api/health/runtime-keys` | Set or clear session runtime keys (`{ cerebras, groq, gemini, clear }`). |
+| `POST /api/health/local-model` | Configure or reset local LLM (`{ endpoint, model, api_key, reset }`). |
+| `POST /api/health/local-model/test` | Probe local `/v1/models` and Ollama `/api/tags` endpoints cleanly. |
 
 ---
 
-## 🧪 Testing & Benchmark Reproducibility
+## Testing & Benchmark Reproducibility
 
-### 1. Offline Automated Benchmark Evaluation
-The benchmark suite runs 100% offline without requiring external network access or LLM API keys:
+### Integration & Unit Test Suite (`pytest`)
+```bash
+# From repo root (using project virtual environment)
+.\.venv\Scripts\python.exe -m pytest -v
+```
+Tests in [`backend/tests/test_api_pipeline.py`](tests/test_api_pipeline.py) verify:
+1. Health check, knowledge graph links, and `POST /api/facts/compare` (`404` on unknown IDs).
+2. Starter PDF streaming, client-extracted ingestion (`ingest-extracted`), scoped RAG, and document cleanup.
+3. Privacy-mode toggling and invalid-key automatic fallback to local/extractive mode.
+4. Markdown table chart extraction and chart-type keyword detection (`piechart` $\rightarrow$ `donut`, `barchart` $\rightarrow$ `bar`, `line` $\rightarrow$ `line`).
+5. Concise non-visual Q&A omitting unrequested charts (`charts == []`) and untruncated Page 13 full-context QA (`FedEx Express` / row `12.`).
+6. Custom local LLM configuration (`POST /api/health/local-model`) and normalized `/v1/chat/completions` routing under Offline mode.
+
+### Offline ML Benchmark Runner
 ```bash
 python -m backend.app.eval.benchmark_runner
 ```
-- **Held-Out Gold Test Set**: Evaluates against 8 hand-adjudicated ground-truth pairs ([`data/gold/gold_test_pairs.json`](file:///c:/Users/vrish/Desktop/superjoin/data/gold/gold_test_pairs.json)) extracted directly from the primary PDF filings. The LightGBM classifier is trained strictly on synthetic weak supervision (`include_gold = False`, 0% data leakage).
-- **Reproducible Scores**:
-  - Overall Pair Classification Accuracy: **62.5%**
-  - Macro F1: **0.622** | Weighted F1: **0.633**
-  - Entity Resolution F1: **0.800** | Fact Matching F1: **0.945**
-  - Scale Normalization Accuracy: **98.5%**
-  - Evidence Grounding Rate: **100%**
-  - Hallucination Rate: **0.0%**
-- Saves timestamped evaluation reports to `data/eval_reports/benchmark_report_v1.1.json`.
-
-### 2. Unit Testing with Pytest
-```bash
-pytest
-```
-Executes test fixtures validating coordinate search, unit scale math, and API endpoint schemas.
+Evaluates the weak-supervision LightGBM classifier against [`data/gold/gold_test_pairs.json`](../data/gold/gold_test_pairs.json) with zero external API calls (`benchmark_report_v1.1.json`: **62.5%** accuracy, **0.6222** Macro F1, **98.5%** numeric normalization, **100%** grounding rate, **0%** hallucination rate).
 
 ---
 
-## ⚙️ Environment Variables Reference
+## Environment Variables Reference
 
-| Variable Name | Required? | Default | Description |
-|---|---|---|---|
-| `GROQ_API_KEY_1` .. `_5` | Recommended | `""` | Pool of Groq API keys for fast Llama-3.3 inference |
-| `GEMINI_API_KEY_1` .. `_5` | Recommended | `""` | Pool of Google Gemini API keys for multimodal synthesis |
-| `CEREBRAS_API_KEY_1` .. `_5` | Optional | `""` | Pool of Cerebras keys for ultra-fast wafer-scale inference |
-| `PRIVACY_MODE` | Optional | `false` | When true, disables cloud LLMs and routes to local Ollama |
-| `LOCAL_MODEL_ENDPOINT` | Optional | `http://localhost:11434/v1` | Local Ollama endpoint for air-gapped execution |
-| `NEO4J_URI` | Optional | `""` | Neo4j AuraDB instance URI |
-| `NEO4J_USERNAME` | Optional | `""` | Neo4j database username |
-| `NEO4J_PASSWORD` | Optional | `""` | Neo4j database password |
-| `MONGO_URI` | Optional | `""` | MongoDB connection URI for persistent audit logging |
-| `CLOUDINARY_CLOUD_NAME` | Optional | `""` | Cloudinary storage account for remote asset hosting |
+| Variable Name | Default | Description |
+|---|---|---|
+| `GROQ_API_KEY_1` .. `_5` | `""` | Pool of Groq API keys (round-robin rotation). |
+| `GEMINI_API_KEY_1` .. `_5` | `""` | Pool of Google Gemini API keys. |
+| `CEREBRAS_API_KEY_1` .. `_5` | `""` | Pool of Cerebras API keys. |
+| `PRIVACY_MODE` | `false` | When `true`, blocks cloud API traffic and uses local/extractive inference only. |
+| `LOCAL_MODEL_ENDPOINT` | `http://localhost:11434/v1` | Default OpenAI-compatible or Ollama server URL (overridable at runtime in UI). |
+| `LOCAL_MODEL_NAME` | `llama3.2:3b` | Default local model tag (`qwen2.5:7b`, `mistral`, etc.). |
+| `LOCAL_MODEL_API_KEY` | `""` | Optional Bearer token for secured local servers (vLLM / Open WebUI). |
+| `NEO4J_URI`, `NEO4J_USERNAME`, `NEO4J_PASSWORD` | `""` | Optional Neo4j AuraDB persistence (falls back to NetworkX if empty). |
+| `MONGO_URI` | `mongodb://localhost:27017/superjoin` | Optional MongoDB document metadata store. |
+| `CLOUDINARY_CLOUD_NAME`, `_API_KEY`, `_API_SECRET` | `""` | Optional remote asset storage. |
