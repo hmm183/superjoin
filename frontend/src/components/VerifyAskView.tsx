@@ -305,7 +305,10 @@ export const VerifyAskView: React.FC<VerifyAskViewProps> = ({
 
       let queryEmbedding: number[] | null = null;
       try {
-        queryEmbedding = await clientAi.embedText(clean);
+        const aiStatus = await clientAi.probe();
+        if (aiStatus.embedLoaded) {
+          queryEmbedding = await clientAi.embedText(clean);
+        }
       } catch {
         queryEmbedding = null;
       }
@@ -367,7 +370,7 @@ export const VerifyAskView: React.FC<VerifyAskViewProps> = ({
       for (const file of pdfs) {
         const res = await runClientPdfIngestion(file, {
           forceClientOcr: forceOcr,
-          computeEmbeddings: true,
+          computeEmbeddings: false,
           onProgress: (p) => setIngestProgress(p),
         });
         uploadedIds.push(res.document.document_id);

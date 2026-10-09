@@ -57,19 +57,25 @@ export async function runClientPdfIngestion(
   options: {
     forceClientOcr?: boolean;
     computeEmbeddings?: boolean;
+    embedOnlyIfWarmed?: boolean;
     onProgress?: (progress: IngestProgress) => void;
   } = {},
 ): Promise<ClientIngestResult> {
-  const { forceClientOcr = false, computeEmbeddings = true, onProgress } = options;
+  const {
+    forceClientOcr = false,
+    computeEmbeddings = false,
+    embedOnlyIfWarmed = true,
+    onProgress,
+  } = options;
 
   const docId = file.name;
   const emit = (p: IngestProgress) => onProgress?.(p);
 
   emit({
     stage: 'hash_store',
-    label: 'Hashing & saving PDF locally',
-    detail: `Reading ${file.name} (${(file.size / 1024).toFixed(0)} KB) into IndexedDB`,
-    percent: 8,
+    label: 'Saving PDF locally',
+    detail: `Storing ${file.name} (${(file.size / 1024).toFixed(0)} KB) in IndexedDB`,
+    percent: 12,
     ocrPagesCount: 0,
     vectorPagesCount: 0,
   });
@@ -81,15 +87,15 @@ export async function runClientPdfIngestion(
 
   emit({
     stage: 'pdfjs_extract',
-    label: 'Extracting vector text with pdf.js Worker',
+    label: 'Extracting text with pdf.js Worker',
     detail: 'Parsing text layer & coordinate bounding boxes locally',
-    percent: 20,
+    percent: 32,
     ocrPagesCount: 0,
     vectorPagesCount: 0,
   });
 
   const { totalPages, pages } = await extractPdfPagesWithPdfJs(docId, bytes, (done, total) => {
-    const pct = 20 + Math.round((done / Math.max(1, total)) * 25);
+    const pct = 32 + Math.round((done / Math.max(1, total)) * 42);
     emit({
       stage: 'pdfjs_extract',
       label: `Parsing PDF page ${done} of ${total}`,
@@ -100,15 +106,28 @@ export async function runClientPdfIngestion(
     });
   });
 
+  let workerProbe = { ocrLoaded: false, embedLoaded: false };
+  if (forceClientOcr || computeEmbeddings) {
+    try {
+      workerProbe = await clientAi.probe();
+    } catch {
+      workerProbe = { ocrLoaded: false, embedLoaded: false };
+    }
+  }
+
   const payloadPages: IngestedPagePayload[] = [];
   let ocrPagesCount = 0;
   let vectorPagesCount = 0;
 
-  const ocrTargets = pages.filter((p) => forceClientOcr || p.needsOcr);
+  // Never stall text-PDF uploads downloading 200+ MB TrOCR for a blank cover page;
+  // run TrOCR automatically only when Force OCR is enabled or on tiny scanned-only uploads already warmed.
+  const allScanned = pages.length > 0 && pages.every((p) => p.needsOcr);
+  const ocrTargets = pages.filter((p) => forceClientOcr || (allScanned && pages.length <= 4 && workerProbe.ocrLoaded && p.needsOcr));
+  const ocrSet = new Set(ocrTargets.map((p) => p.page_number));
 
   for (let i = 0; i < pages.length; i++) {
     const pg = pages[i];
-    const shouldOcr = forceClientOcr || pg.needsOcr;
+    const shouldOcr = ocrSet.has(pg.page_number);
 
     let finalSource: 'pdfjs_vector' | 'client_onnx_ocr' = 'pdfjs_vector';
     let finalText = pg.text;
@@ -121,14 +140,14 @@ export async function runClientPdfIngestion(
       emit({
         stage: 'client_ocr',
         label: `Client ONNX OCR (Page ${pg.page_number})`,
-        detail: `Running TrOCR Web Worker (${doneIdx}/${Math.max(1, ocrTargets.length)} low-text pages)`,
-        percent: 45 + Math.round((doneIdx / Math.max(1, ocrTargets.length)) * 30),
+        detail: `Running TrOCR Web Worker (${doneIdx}/${Math.max(1, ocrTargets.length)} pages)`,
+        percent: 74 + Math.round((doneIdx / Math.max(1, ocrTargets.length)) * 12),
         ocrPagesCount,
         vectorPagesCount,
       });
 
       try {
-        const { bands, pageWidth } = await renderPageBandsForOcr(docId, pg.page_number, bytes, 6);
+        const { bands, pageWidth } = await renderPageBandsForOcr(docId, pg.page_number, bytes, 4);
         const ocrRes = await clientAi.ocrBands(bands, pageWidth || pg.page_width);
         if (ocrRes.ocrText.trim()) {
           ocrText = ocrRes.ocrText.trim();
@@ -149,12 +168,18 @@ export async function runClientPdfIngestion(
     }
 
     let embedding: number[] | null = null;
-    if (computeEmbeddings && finalText.trim().length > 15) {
+    const canEmbedFast =
+      computeEmbeddings &&
+      finalText.trim().length > 15 &&
+      i < 12 &&
+      (!embedOnlyIfWarmed || workerProbe.embedLoaded);
+
+    if (canEmbedFast) {
       emit({
         stage: 'client_embed',
         label: `Embedding Page ${pg.page_number}/${totalPages}`,
-        detail: 'Computing MiniLM-L6-v2 semantic vector locally',
-        percent: 76 + Math.round(((i + 1) / Math.max(1, pages.length)) * 14),
+        detail: 'Computing cached MiniLM semantic vector',
+        percent: 82 + Math.round(((i + 1) / Math.max(1, Math.min(pages.length, 12))) * 8),
         ocrPagesCount,
         vectorPagesCount,
       });
@@ -173,7 +198,7 @@ export async function runClientPdfIngestion(
       text: finalText,
       ocr_text: ocrText,
       vector_char_count: pg.vector_char_count,
-      blocks: finalBlocks,
+      blocks: finalBlocks.slice(0, 160),
       tables: [],
       embedding,
     });

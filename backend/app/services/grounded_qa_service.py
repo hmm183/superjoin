@@ -39,13 +39,18 @@ class GroundedQAService:
         self._indexed = False
 
     def ensure_indexed(self):
-        """Lazily indexes all pages across starter and uploaded PDFs."""
+        """Lazily indexes all active starter and uploaded PDFs."""
         if self._indexed and self.page_index:
             return
 
+        from backend.app.services.document_ingestor import document_ingestor
+
         self.page_index = []
+        active_starter = document_ingestor.ACTIVE_STARTER_FILENAMES
         starter_dir = settings.STARTER_DATASETS_DIR
-        pdf_paths = list(starter_dir.glob("**/*.pdf"))
+        pdf_paths = [
+            p for p in sorted(starter_dir.glob("**/*.pdf")) if p.name in active_starter
+        ]
 
         upload_dir = settings.DATA_DIR / "uploads"
         if upload_dir.exists():

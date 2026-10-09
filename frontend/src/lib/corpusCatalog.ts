@@ -25,61 +25,11 @@ export interface StarterDocumentMeta {
 
 export const STARTER_DOCUMENTS: StarterDocumentMeta[] = [
   {
-    id: '02-delhivery-annual-report-fy24-excerpt.pdf',
-    title: 'Delhivery FY24 Annual Report',
-    group: 'delhivery-financials',
-    is_system_protected: true,
-    targetPages: [15, 29, 32],
-    facts: [
-      {
-        id: 'f_dlhv_ebitda',
-        label: 'Adjusted EBITDA (FY24)',
-        val: '126.6 Crore (1,266 M)',
-        page: 15,
-        bbox: { x1: 68.4, y1: 120.5, x2: 495.2, y2: 145.0, page_width: 595.32, page_height: 841.92 },
-        cell: 'Financial Highlights, Line 4',
-      },
-      {
-        id: 'f_dlhv_rev_ar',
-        label: 'Total Income / Revenue',
-        val: '8,141.5 Crore',
-        page: 29,
-        bbox: { x1: 72.0, y1: 310.0, x2: 520.0, y2: 332.0, page_width: 595.32, page_height: 841.92 },
-        cell: 'Table 3.1, Line 1',
-      },
-    ],
-  },
-  {
-    id: '03-delhivery-q4-fy24-earnings-presentation.pdf',
-    title: 'Delhivery Q4 FY24 Earnings Deck',
-    group: 'delhivery-financials',
-    is_system_protected: true,
-    targetPages: [6, 9, 13],
-    facts: [
-      {
-        id: 'f_dlhv_ocr_clash',
-        label: 'EBITDA OCR Dispute',
-        val: '1,266 Million INR (OCR read 1,266 Crore)',
-        page: 6,
-        bbox: { x1: 110.2, y1: 215.0, x2: 510.8, y2: 245.5, page_width: 720.0, page_height: 540.0 },
-        cell: 'Slide 6, Box B (Normalized Margin)',
-      },
-      {
-        id: 'f_dlhv_rev_ppt',
-        label: 'Q4 Service Revenue',
-        val: '2,076 Crore',
-        page: 9,
-        bbox: { x1: 95.0, y1: 190.0, x2: 410.0, y2: 218.0, page_width: 720.0, page_height: 540.0 },
-        cell: 'Slide 9, Segment Breakdown',
-      },
-    ],
-  },
-  {
     id: '01-delhivery-prospectus-2022-excerpt.pdf',
     title: 'Delhivery IPO Prospectus 2022',
     group: 'delhivery-financials',
     is_system_protected: true,
-    targetPages: [3, 26, 34],
+    targetPages: [3, 13, 26],
     facts: [
       {
         id: 'f_dlhv_hist_rev',
@@ -88,31 +38,6 @@ export const STARTER_DOCUMENTS: StarterDocumentMeta[] = [
         page: 3,
         bbox: { x1: 65.0, y1: 420.0, x2: 530.0, y2: 445.0, page_width: 595.32, page_height: 841.92 },
         cell: 'Executive Overview, Para 4',
-      },
-    ],
-  },
-  {
-    id: '01-india-economic-survey-2024-25-excerpt.pdf',
-    title: 'India Economic Survey 2024-25',
-    group: 'india-macroeconomy',
-    is_system_protected: true,
-    targetPages: [28, 46, 76],
-    facts: [
-      {
-        id: 'f_ind_gdp_survey',
-        label: 'Real GDP Growth (FY25)',
-        val: '6.5%',
-        page: 46,
-        bbox: { x1: 90.0, y1: 180.0, x2: 380.0, y2: 215.0, page_width: 576.0, page_height: 792.0 },
-        cell: 'Table 1.1, Baseline Projection',
-      },
-      {
-        id: 'f_ind_cpi_survey',
-        label: 'CPI Headline Inflation',
-        val: '5.4%',
-        page: 28,
-        bbox: { x1: 130.0, y1: 435.0, x2: 240.0, y2: 465.0, page_width: 576.0, page_height: 792.0 },
-        cell: 'Table 2.1, CPI Row',
       },
     ],
   },
@@ -130,23 +55,6 @@ export const STARTER_DOCUMENTS: StarterDocumentMeta[] = [
         page: 35,
         bbox: { x1: 95.0, y1: 260.0, x2: 340.0, y2: 295.0, page_width: 612.0, page_height: 792.0 },
         cell: 'Box II.1, Macro Indicators',
-      },
-    ],
-  },
-  {
-    id: '03-imf-india-2025-article-iv-excerpt.pdf',
-    title: 'IMF India 2025 Article IV Report',
-    group: 'india-macroeconomy',
-    is_system_protected: true,
-    targetPages: [5, 14, 17],
-    facts: [
-      {
-        id: 'f_imf_gdp',
-        label: 'Real GDP Growth Projection',
-        val: '7.0%',
-        page: 14,
-        bbox: { x1: 85.0, y1: 220.0, x2: 350.0, y2: 255.0, page_width: 612.0, page_height: 792.0 },
-        cell: 'Table 1, Executive Summary',
       },
     ],
   },

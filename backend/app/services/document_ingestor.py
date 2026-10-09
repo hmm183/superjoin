@@ -188,7 +188,7 @@ class DocumentIngestor:
                 multi_parser_engine.recorded_disagreements[conflict_id] = disagreement
 
         grounded_qa_service.upsert_document_pages(doc_id, qa_pages)
-        new_edges = graph_service.link_candidate_facts(all_facts)
+        new_edges = graph_service.link_candidate_facts(all_facts, max_pairs=80)
         doc_record.extracted_facts_count = len(all_facts)
         return {
             "document": doc_record.model_dump(),
@@ -198,8 +198,13 @@ class DocumentIngestor:
             "ocr_pages": ocr_pages_count,
         }
 
+    ACTIVE_STARTER_FILENAMES = {
+        "01-delhivery-prospectus-2022-excerpt.pdf",
+        "02-rbi-annual-report-2024-25-excerpt.pdf",
+    }
+
     def _scan_and_index_starter_datasets(self):
-        """Scans and indexes the unpacked starter datasets."""
+        """Scans and indexes the compact default starter datasets for fast startup."""
         starter_dir = settings.STARTER_DATASETS_DIR
         if not starter_dir.exists():
             return
@@ -209,8 +214,9 @@ class DocumentIngestor:
             if not group_dir.exists():
                 continue
 
-            for pdf_path in group_dir.glob("*.pdf"):
-                self.index_pdf(pdf_path, dataset_group)
+            for pdf_path in sorted(group_dir.glob("*.pdf")):
+                if pdf_path.name in self.ACTIVE_STARTER_FILENAMES:
+                    self.index_pdf(pdf_path, dataset_group)
 
     def index_pdf(self, pdf_path: Path, dataset_group: str) -> DocumentRecord:
         filename = pdf_path.name

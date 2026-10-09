@@ -89,7 +89,7 @@ function App() {
   const [factBId, setFactBId] = useState<string>('');
   const [selectedDocIds, setSelectedDocIds] = useState<string[]>([]);
   const [workbenchDocId, setWorkbenchDocId] = useState<string>(STARTER_DOCUMENTS[0].id);
-  const [workbenchPage, setWorkbenchPage] = useState<number>(15);
+  const [workbenchPage, setWorkbenchPage] = useState<number>(STARTER_DOCUMENTS[0].targetPages[0] || 1);
 
   const [proofTarget, setProofTarget] = useState<ProofTarget | null>(null);
   const [cmdkOpen, setCmdkOpen] = useState<boolean>(false);

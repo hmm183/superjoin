@@ -36,7 +36,7 @@
 
 | Area | Upgrade Summary |
 |---|---|
-| **Client-Side Edge AI (`pdfjs-dist` + Web Worker)** | PDF parsing, high-DPI canvas rendering, `Xenova/trocr-small-printed` OCR, and `Xenova/all-MiniLM-L6-v2` semantic embeddings execute directly inside a dedicated browser Web Worker (WebGPU / WASM) backed by IndexedDB (`eg_local_pdfs_v1`). |
+| **Client-Side Edge AI (`pdfjs-dist` + Web Worker)** | Fast-path `pdfjs-dist` parsing, IndexedDB byte storage (`eg_local_pdfs_v1`), and compact default sample corpus (2 filings, 200 pages) keep uploads sub-5s, while on-demand/pre-cached `Xenova/trocr-small-printed` OCR and `Xenova/all-MiniLM-L6-v2` embeddings run inside a WebGPU/WASM worker. |
 | **Chat-First Studio & On-Demand Visuals (`Ask & Report`)** | Standard questions return crisp, concise grounded Markdown answers without clutter; interactive **Bar**, **Trend**, **Pie (`donut`)**, and **Delta** SVG charts appear when requested (or in `Visual report` mode) alongside a resizable Executive Report drawer. |
 | **Strict Subtopic Scoping** | Prevents stale chart recycling across chat turns and decomposes explicit section queries (e.g., *"piechart only for probability's subtopics"*) strictly within the requested document and heading. |
 | **Daylight PDF Viewer & Untruncated Page QA** | Conditional multi-PDF sidebar (hidden when 1 PDF is active), editable numeric page-jump toolbar (`Page [N] / M`), safe vector confidence display, `EditorialMarkdown` formatted Page QA, and `12,000`-character full-page context so bottom table rows are never truncated. |
